@@ -105,14 +105,15 @@ impl KernelPool {
         self.kernels.iter().map(|(p, _)| p.as_path()).collect()
     }
 
-    /// State of `target` relative to `center` at `et`, in the frame the
-    /// segments are stated in, which is J2000 for DE-series kernels.
+    /// J2000 state of `target` relative to `center` at `et`. Every selected
+    /// SPK segment is normalized from its declared inertial frame before
+    /// direct or chained arithmetic.
     pub fn spk_state(&self, target: i32, center: i32, et: f64) -> Result<[f64; 6], PoolError> {
         self.state(target, center, et, 0)
     }
 
-    /// States for a batch of epochs, in input order, rotated into
-    /// `frame`.
+    /// States for a batch of epochs, in input order, rotated from the
+    /// normalized J2000 result into `frame`.
     pub fn spk_state_batch(
         &self,
         target: i32,

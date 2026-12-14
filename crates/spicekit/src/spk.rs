@@ -2,9 +2,10 @@
 //!
 //! Parses DAF segments into typed `SpkSegment`s and evaluates each
 //! supported NAIF data type at a requested TDB ephemeris time. Returned
-//! states are 6-vectors (km, km/s) in the segment's native frame, which
-//! the caller may rotate to another frame. All times are TDB seconds
-//! past J2000.
+//! states are 6-vectors (km, km/s). Segment states are normalized from
+//! their declared inertial frame to J2000 before direct, reverse, or
+//! chained arithmetic; callers may request another supported output
+//! frame. All times are TDB seconds past J2000.
 //!
 //! Supported data types:
 //! - **Type 2** — Chebyshev (position only). Velocity is the analytic
@@ -39,6 +40,10 @@ use crate::frame::{rotate_state, NaifFrame};
 /// always true).
 const MRU_EMPTY: usize = usize::MAX;
 
+/// NAIF inertial frame ids supported for SPK segment states.
+const J2000_FRAME_ID: i32 = 1;
+const ECLIPJ2000_FRAME_ID: i32 = 17;
+
 #[derive(Debug, Error)]
 pub enum SpkError {
     #[error(transparent)]
@@ -47,6 +52,11 @@ pub enum SpkError {
     NoCoverage { target: i32, center: i32, et: f64 },
     #[error("unsupported SPK data type {0}")]
     UnsupportedType(i32),
+    /// The selected segment declares an inertial frame this reader cannot
+    /// normalize. This public variant is new after 0.2.3; exhaustive matches
+    /// must include it.
+    #[error("unsupported SPK reference frame {0}")]
+    UnsupportedFrame(i32),
     #[error("malformed Type 2 segment: {0}")]
     BadType2(&'static str),
 }
@@ -689,6 +699,9 @@ pub struct SpkFile {
     /// in `last_segment` without making `state()` history-dependent.
     /// See struct-level docs.
     cacheable: Vec<bool>,
+    /// Allows the overwhelmingly common DE-series case to retain its old
+    /// frame-free hot path. Non-J2000 files take the frame-normalizing path.
+    all_j2000: bool,
     last_segment: AtomicUsize,
 }
 
@@ -764,10 +777,14 @@ impl SpkFile {
             }
         }
 
+        let all_j2000 = segments
+            .iter()
+            .all(|segment| segment.frame == J2000_FRAME_ID);
         Ok(SpkFile {
             segments,
             index,
             cacheable,
+            all_j2000,
             last_segment: AtomicUsize::new(MRU_EMPTY),
         })
     }
@@ -776,9 +793,9 @@ impl SpkFile {
         &self.segments
     }
 
-    /// State in the requested inertial frame. SPK segments are read in
-    /// their native frame (J2000 for DE-series kernels) and rotated to
-    /// `out_frame`.
+    /// State in the requested inertial frame. Every selected segment is
+    /// normalized from its declared frame before direct or chained state
+    /// arithmetic, then the resulting J2000 state is rotated to `out_frame`.
     pub fn state_in_frame(
         &self,
         target: i32,
@@ -787,19 +804,42 @@ impl SpkFile {
         out_frame: NaifFrame,
     ) -> Result<[f64; 6], SpkError> {
         let s = self.state(target, center, et)?;
-        // Assume segment frame == J2000 (true for DE-series; other
-        // cases will be flagged when we add non-J2000 SPKs).
         Ok(rotate_state(NaifFrame::J2000, out_frame, &s))
     }
 
-    /// State of `target` relative to `center` at `et` (TDB seconds past
-    /// J2000). Walks the body chain if no direct segment is available
+    /// J2000 state of `target` relative to `center` at `et` (TDB seconds
+    /// past J2000). Walks the body chain if no direct segment is available
     /// for the pair: computes state(target -> SSB) and state(center ->
-    /// SSB) by recursively summing segments rooted at body 0 (SSB),
-    /// then subtracts. All segments must share the same inertial frame;
-    /// this holds for DE-series planetary ephemerides (all J2000).
+    /// SSB) by recursively summing segments rooted at body 0 (SSB), then
+    /// subtracts. Each selected edge is first normalized from its declared
+    /// inertial frame; unsupported frames fail instead of being relabelled.
+    ///
+    /// The single-file fallback preserves its historical precedence: prefer
+    /// the first covering edge centered on SSB, otherwise use the first
+    /// covering non-SSB edge. This differs from [`crate::KernelPool`], whose
+    /// furnished-file routing follows `spksfs` last-covering priority.
+    ///
+    /// # Compatibility
+    ///
+    /// Prior 0.2.x behavior returned the native segment frame for a direct
+    /// non-J2000 pair. This method now has one unambiguous output frame:
+    /// J2000. Use [`Self::state_in_frame`] for an explicit alternative.
     #[inline]
     pub fn state(&self, target: i32, center: i32, et: f64) -> Result<[f64; 6], SpkError> {
+        if self.all_j2000 {
+            self.state_impl::<false>(target, center, et)
+        } else {
+            self.state_impl::<true>(target, center, et)
+        }
+    }
+
+    #[inline]
+    fn state_impl<const NORMALIZE_FRAMES: bool>(
+        &self,
+        target: i32,
+        center: i32,
+        et: f64,
+    ) -> Result<[f64; 6], SpkError> {
         if target == center {
             return Ok([0.0; 6]);
         }
@@ -817,23 +857,28 @@ impl SpkFile {
                 && et >= seg.start_et
                 && et <= seg.end_et
             {
-                return Self::eval_segment(seg, et);
+                return Self::eval_segment::<NORMALIZE_FRAMES>(seg, et);
             }
         }
 
-        if let Some(s) = self.try_direct(target, center, et)? {
+        if let Some(s) = self.try_direct::<NORMALIZE_FRAMES>(target, center, et)? {
             return Ok(s);
         }
-        self.state_via_ssb_chain(target, center, et)
+        self.state_via_ssb_chain::<NORMALIZE_FRAMES>(target, center, et)
     }
 
     /// SSB-chain fallback path. Marked `#[cold]` so LLVM keeps it off
     /// the hot I-cache line for `state()`.
     #[cold]
     #[inline(never)]
-    fn state_via_ssb_chain(&self, target: i32, center: i32, et: f64) -> Result<[f64; 6], SpkError> {
-        let t_ssb = self.state_wrt_ssb(target, et)?;
-        let c_ssb = self.state_wrt_ssb(center, et)?;
+    fn state_via_ssb_chain<const NORMALIZE_FRAMES: bool>(
+        &self,
+        target: i32,
+        center: i32,
+        et: f64,
+    ) -> Result<[f64; 6], SpkError> {
+        let t_ssb = self.state_wrt_ssb::<NORMALIZE_FRAMES>(target, et)?;
+        let c_ssb = self.state_wrt_ssb::<NORMALIZE_FRAMES>(center, et)?;
         let mut out = [0.0_f64; 6];
         for i in 0..6 {
             out[i] = t_ssb[i] - c_ssb[i];
@@ -851,7 +896,12 @@ impl SpkFile {
     /// the cache always points at a segment whose `target`/`center`
     /// match the query exactly).
     #[inline]
-    fn try_direct(&self, target: i32, center: i32, et: f64) -> Result<Option<[f64; 6]>, SpkError> {
+    fn try_direct<const NORMALIZE_FRAMES: bool>(
+        &self,
+        target: i32,
+        center: i32,
+        et: f64,
+    ) -> Result<Option<[f64; 6]>, SpkError> {
         if let Some(indices) = self.index.get(&(target, center)) {
             for &i in indices.iter().rev() {
                 let seg = &self.segments[i];
@@ -859,7 +909,7 @@ impl SpkFile {
                     if self.cacheable[i] {
                         self.last_segment.store(i, Ordering::Relaxed);
                     }
-                    return Ok(Some(Self::eval_segment(seg, et)?));
+                    return Ok(Some(Self::eval_segment::<NORMALIZE_FRAMES>(seg, et)?));
                 }
             }
         }
@@ -867,7 +917,7 @@ impl SpkFile {
             for &i in indices.iter().rev() {
                 let seg = &self.segments[i];
                 if et >= seg.start_et && et <= seg.end_et {
-                    let mut s = Self::eval_segment(seg, et)?;
+                    let mut s = Self::eval_segment::<NORMALIZE_FRAMES>(seg, et)?;
                     for v in s.iter_mut() {
                         *v = -*v;
                     }
@@ -879,13 +929,29 @@ impl SpkFile {
     }
 
     #[inline]
-    fn eval_segment(seg: &SpkSegment, et: f64) -> Result<[f64; 6], SpkError> {
-        match &seg.payload {
+    fn eval_segment<const NORMALIZE_FRAMES: bool>(
+        seg: &SpkSegment,
+        et: f64,
+    ) -> Result<[f64; 6], SpkError> {
+        let native = match &seg.payload {
             SpkPayload::Type2(t) => t.evaluate(et),
             SpkPayload::Type3(t) => t.evaluate(et),
             SpkPayload::Type9(t) => t.evaluate(et),
             SpkPayload::Type13(t) => t.evaluate(et),
             SpkPayload::Unsupported => Err(SpkError::UnsupportedType(seg.data_type)),
+        }?;
+        if !NORMALIZE_FRAMES {
+            debug_assert_eq!(seg.frame, J2000_FRAME_ID);
+            return Ok(native);
+        }
+        match seg.frame {
+            J2000_FRAME_ID => Ok(native),
+            ECLIPJ2000_FRAME_ID => Ok(rotate_state(
+                NaifFrame::EclipJ2000,
+                NaifFrame::J2000,
+                &native,
+            )),
+            frame => Err(SpkError::UnsupportedFrame(frame)),
         }
     }
 
@@ -895,7 +961,11 @@ impl SpkFile {
     /// reached when no direct segment covers the requested pair.
     #[cold]
     #[inline(never)]
-    fn state_wrt_ssb(&self, body: i32, et: f64) -> Result<[f64; 6], SpkError> {
+    fn state_wrt_ssb<const NORMALIZE_FRAMES: bool>(
+        &self,
+        body: i32,
+        et: f64,
+    ) -> Result<[f64; 6], SpkError> {
         if body == 0 {
             return Ok([0.0; 6]);
         }
@@ -904,7 +974,7 @@ impl SpkFile {
         // NAIF body chains are shallow (planet -> barycenter -> SSB is
         // depth 2); 32 is far beyond any realistic depth.
         for _ in 0..32 {
-            let (delta, next_center) = self.step_toward_ssb(cur, et)?;
+            let (delta, next_center) = self.step_toward_ssb::<NORMALIZE_FRAMES>(cur, et)?;
             for i in 0..6 {
                 total[i] += delta[i];
             }
@@ -927,14 +997,20 @@ impl SpkFile {
         })
     }
 
-    /// Pick one segment whose target is `body`, whose covers `et`, and
-    /// whose center is closer to SSB (prefer center = 0 when available;
-    /// otherwise the first matching segment). Returns the segment state
-    /// and the center body we advanced to. Cold path.
+    /// Pick one segment whose target is `body` and which covers `et`, using
+    /// the single-file fallback's existing precedence: the first SSB-centered
+    /// edge when one exists, otherwise the first matching non-SSB edge. This
+    /// is intentionally not the cross-center `spksfs` precedence implemented
+    /// by [`crate::KernelPool`]. Evaluate only the chosen edge so an unused
+    /// unsupported or malformed edge cannot abort the chain. Cold path.
     #[cold]
     #[inline(never)]
-    fn step_toward_ssb(&self, body: i32, et: f64) -> Result<([f64; 6], i32), SpkError> {
-        let mut preferred: Option<(&SpkSegment, [f64; 6])> = None;
+    fn step_toward_ssb<const NORMALIZE_FRAMES: bool>(
+        &self,
+        body: i32,
+        et: f64,
+    ) -> Result<([f64; 6], i32), SpkError> {
+        let mut preferred: Option<&SpkSegment> = None;
         for seg in &self.segments {
             if seg.target != body {
                 continue;
@@ -942,16 +1018,15 @@ impl SpkFile {
             if et < seg.start_et || et > seg.end_et {
                 continue;
             }
-            let s = Self::eval_segment(seg, et)?;
             if seg.center == 0 {
-                return Ok((s, 0));
+                return Ok((Self::eval_segment::<NORMALIZE_FRAMES>(seg, et)?, 0));
             }
             if preferred.is_none() {
-                preferred = Some((seg, s));
+                preferred = Some(seg);
             }
         }
         match preferred {
-            Some((seg, s)) => Ok((s, seg.center)),
+            Some(seg) => Ok((Self::eval_segment::<NORMALIZE_FRAMES>(seg, et)?, seg.center)),
             None => Err(SpkError::NoCoverage {
                 target: body,
                 center: 0,

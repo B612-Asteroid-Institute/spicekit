@@ -7,6 +7,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `SpkFile::state`, `KernelPool::spk_state`, and their Python default-state
+  counterparts now consistently return J2000 states. Prior 0.2.x behavior for
+  a directly read non-J2000 segment returned that segment's native frame;
+  callers that require ECLIPJ2000 should use the explicit output-frame APIs.
+- Add the public `SpkError::UnsupportedFrame(i32)` variant. Downstream Rust
+  code that exhaustively matches `SpkError` must handle the new variant. The
+  appropriate 0.x release version is intentionally left for release review;
+  this source change does not bump the package version.
+
+### Fixed
+
+- Normalize supported SPK segment frames (`J2000` and `ECLIPJ2000`) to
+  J2000 before direct, reverse, or chained state arithmetic; explicit-frame
+  APIs then apply the requested output rotation. Unsupported selected segment
+  frames fail instead of being treated as J2000. Single-file SSB fallback now
+  selects its existing preferred edge before evaluating it, so a discarded
+  unsupported edge cannot abort an otherwise valid chain.
+
 ## [0.2.3] — 2026-10-22
 
 ### Added

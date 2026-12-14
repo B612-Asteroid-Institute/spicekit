@@ -232,13 +232,16 @@ impl Backend {
                 } else {
                     NaifFrame::EclipJ2000
                 };
-                // Newest-first — mirror RustBackend's fallback loop over
-                // readers. First reader that can satisfy every ET wins.
+                // Newest-first. Only missing coverage falls through to an
+                // older reader; malformed data, unsupported data types, and
+                // unsupported segment frames fail closed on the selected
+                // higher-priority kernel.
                 let mut last_err: Option<SpkError> = None;
                 for reader in self.spk_readers_newest_first() {
                     match try_states_in_frame(reader, target, observer, ets, out_frame) {
                         Ok(v) => return Ok(v),
-                        Err(e) => last_err = Some(e),
+                        Err(e @ SpkError::NoCoverage { .. }) => last_err = Some(e),
+                        Err(e) => return Err(BackendError::Spk(e)),
                     }
                 }
                 Err(match last_err {
@@ -506,4 +509,54 @@ fn normalize_body_name(raw: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spicekit::spk_writer::{SpkWriter, Type3Record, Type3Segment};
+    use tempfile::NamedTempFile;
+
+    fn constant_spk(frame_id: i32, x: f64) -> NamedTempFile {
+        let mut writer = SpkWriter::new_spk("bench-priority-test");
+        writer
+            .add_type3(Type3Segment {
+                target: 1_001,
+                center: 0,
+                frame_id,
+                start_et: 0.0,
+                end_et: 10.0,
+                segment_id: format!("FRAME_{frame_id}"),
+                intlen: 10.0,
+                init: 0.0,
+                records: vec![Type3Record {
+                    mid: 5.0,
+                    radius: 5.0,
+                    x: vec![x],
+                    y: vec![2.0],
+                    z: vec![3.0],
+                    vx: vec![0.0],
+                    vy: vec![0.0],
+                    vz: vec![0.0],
+                }],
+            })
+            .unwrap();
+        let file = NamedTempFile::new().unwrap();
+        writer.write(file.path()).unwrap();
+        file
+    }
+
+    #[test]
+    fn selected_unsupported_spk_frame_does_not_fall_through_to_older_reader() {
+        let valid = constant_spk(1, 1.0);
+        let unsupported = constant_spk(999, 2.0);
+        let mut backend = Backend::new();
+        backend.furnsh(valid.path()).unwrap();
+        backend.furnsh(unsupported.path()).unwrap();
+
+        assert!(matches!(
+            backend.spkez_batch(1_001, 0, "J2000", &[5.0]),
+            Err(BackendError::Spk(SpkError::UnsupportedFrame(999)))
+        ));
+    }
 }
