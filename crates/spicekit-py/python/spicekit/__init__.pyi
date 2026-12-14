@@ -21,11 +21,11 @@ class NaifSpk:
     def state(
         self, target: int, center: int, et: float
     ) -> tuple[float, float, float, float, float, float]:
-        """Return (x, y, z, vx, vy, vz) in km and km/s at TDB seconds past J2000."""
+        """Return the native-frame state; mixed-frame chains require an explicit frame."""
     def state_batch(
         self, target: int, center: int, ets: NDArray[np.float64]
     ) -> NDArray[np.float64]:
-        """Return shape (N, 6) state vectors for each et in `ets`."""
+        """Return shape (N, 6) native-frame states; mixed chains raise an error."""
     def state_batch_in_frame(
         self,
         target: int,

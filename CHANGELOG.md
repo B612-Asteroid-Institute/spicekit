@@ -7,6 +7,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Default SPK state APIs keep their 0.2.x signatures and native reference
+  frame for direct, reverse, and genuinely same-frame chain reads. Single-file
+  chains now stop arithmetic at the first common center instead of evaluating
+  and cancelling the shared suffix; this can change low-order result bits from
+  0.2.x while avoiding irrelevant work. A chain whose contributing segments
+  declare different frames now returns `SpkError::MixedFrames`; callers must
+  use an existing explicit-output-frame API to combine it safely.
+- Add the public `SpkError::UnsupportedFrame(i32)` and
+  `SpkError::MixedFrames { first, second }` variants. Downstream Rust code that
+  exhaustively matches `SpkError` must handle them. Release review should treat
+  this as a breaking 0.x API change (ordinarily `0.3.0`, not `0.2.4`); this
+  source change intentionally neither selects nor applies a version bump.
+
+### Fixed
+
+- Explicit SPK frame APIs now honor selected segment frames (`J2000` and
+  `ECLIPJ2000`), transforming only when native and requested axes differ and
+  before mixed-frame arithmetic. Native direct and homogeneous reads can still
+  interpolate otherwise uninterpreted frame ids; an explicit conversion of a
+  selected unsupported frame fails instead of treating it as J2000.
+- Resolve exact contributing routes before segment evaluation. Single-file SSB
+  fallback still uses its existing first-SSB-otherwise-first-non-SSB priority,
+  but discarded candidates and shared suffixes beyond the first common node no
+  longer abort an otherwise valid relative-state query. Because routing now
+  completes before payload evaluation, a coincident missing-route error takes
+  diagnostic precedence over a payload error on another selected edge.
+
 ## [0.2.3] — 2026-10-22
 
 ### Added

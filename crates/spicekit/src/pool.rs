@@ -8,11 +8,10 @@ use thiserror::Error;
 
 use crate::daf::{DafError, DafFile};
 use crate::frame::{
-    j2000_to_eclipj2000, pck_euler_rotation_and_derivative, rotate_state, sxform_from_rotation,
-    NaifFrame,
+    j2000_to_eclipj2000, pck_euler_rotation_and_derivative, sxform_from_rotation, NaifFrame,
 };
 use crate::pck::{PckError, PckFile};
-use crate::spk::{SpkError, SpkFile};
+use crate::spk::{EvaluatedSegment, SpkError, SpkFile, SpkSegment};
 
 /// Longest body chain `spk_state` will walk, a bound on bad kernels.
 const MAX_CHAIN: usize = 32;
@@ -105,14 +104,16 @@ impl KernelPool {
         self.kernels.iter().map(|(p, _)| p.as_path()).collect()
     }
 
-    /// State of `target` relative to `center` at `et`, in the frame the
-    /// segments are stated in, which is J2000 for DE-series kernels.
+    /// State of `target` relative to `center` at `et`, retaining native
+    /// values when every contributing segment uses one reference frame.
+    /// Mixed-frame routes require [`Self::spk_state_batch`] with an explicit
+    /// output frame.
     pub fn spk_state(&self, target: i32, center: i32, et: f64) -> Result<[f64; 6], PoolError> {
-        self.state(target, center, et, 0)
+        self.state(target, center, et, 0, None)
     }
 
-    /// States for a batch of epochs, in input order, rotated into
-    /// `frame`.
+    /// States for a batch of epochs in an explicit output frame. Routing is
+    /// resolved before evaluation; only contributing edges are transformed.
     pub fn spk_state_batch(
         &self,
         target: i32,
@@ -122,10 +123,7 @@ impl KernelPool {
     ) -> Result<Vec<[f64; 6]>, PoolError> {
         ets.iter()
             .enumerate()
-            .map(|(index, &et)| {
-                let state = self.state(target, center, et, index)?;
-                Ok(rotate_state(NaifFrame::J2000, frame, &state))
-            })
+            .map(|(index, &et)| self.state(target, center, et, index, Some(frame)))
             .collect()
     }
 
@@ -226,11 +224,12 @@ impl KernelPool {
         center: i32,
         et: f64,
         index: usize,
+        out_frame: Option<NaifFrame>,
     ) -> Result<[f64; 6], PoolError> {
         if target == center {
             return Ok([0.0; 6]);
         }
-        self.chain(target, center, et)?
+        self.chain(target, center, et, out_frame)?
             .ok_or(PoolError::SpkInsufficientData {
                 target,
                 center,
@@ -239,59 +238,79 @@ impl KernelPool {
             })
     }
 
-    /// Meet the walks from both bodies at the first common node.
-    fn chain(&self, target: i32, center: i32, et: f64) -> Result<Option<[f64; 6]>, PoolError> {
-        let (up, up_states) = self.walk(target, &[center], et)?;
-        let (down, down_states) = self.walk(center, &up, et)?;
+    /// Select both walks and their first common node before evaluating only
+    /// the contributing prefixes. A target-walk suffix beyond the common node
+    /// is never interpolated or frame-checked.
+    fn chain(
+        &self,
+        target: i32,
+        center: i32,
+        et: f64,
+        out_frame: Option<NaifFrame>,
+    ) -> Result<Option<[f64; 6]>, PoolError> {
+        let (up, up_segments) = self.walk(target, &[center], et);
+        let (down, down_segments) = self.walk(center, &up, et);
         for (m, node) in down.iter().enumerate() {
-            let Some(k) = up.iter().position(|n| n == node) else {
+            let Some(k) = up.iter().position(|candidate| candidate == node) else {
                 continue;
             };
-            let mut out = [0.0f64; 6];
-            for state in &up_states[..k] {
-                for (slot, value) in out.iter_mut().zip(state) {
-                    *slot += value;
-                }
-            }
-            for state in &down_states[..m] {
-                for (slot, value) in out.iter_mut().zip(state) {
-                    *slot -= value;
-                }
-            }
-            return Ok(Some(out));
+            let mut up = SpkFile::evaluate_route(&up_segments[..k], et)?;
+            let mut down = SpkFile::evaluate_route(&down_segments[..m], et)?;
+            let state =
+                SpkFile::compose_evaluated(&mut up, &mut down, out_frame, Self::compose_values)?;
+            return Ok(Some(state));
         }
         Ok(None)
     }
 
-    /// Nodes from `body` toward the barycentre, with pairwise states.
-    fn walk(
-        &self,
-        body: i32,
-        stop: &[i32],
-        et: f64,
-    ) -> Result<(Vec<i32>, Vec<[f64; 6]>), PoolError> {
-        let mut nodes = vec![body];
-        let mut states = Vec::new();
+    /// Nodes and selected segments from `body` toward the barycentre. Segment
+    /// payloads remain untouched until the common node is known.
+    fn walk<'a>(&'a self, body: i32, stop: &[i32], et: f64) -> (Vec<i32>, Vec<&'a SpkSegment>) {
+        let mut nodes = Vec::with_capacity(4);
+        nodes.push(body);
+        let mut segments = Vec::with_capacity(3);
         while nodes.len() <= MAX_CHAIN {
             let current = nodes[nodes.len() - 1];
             if current == 0 || stop.contains(&current) {
                 break;
             }
-            let Some((file, next)) = self.step(current, et) else {
+            let Some(segment) = self.step(current, et) else {
                 break;
             };
-            if nodes.contains(&next) {
+            if nodes.contains(&segment.center) {
                 break;
             }
-            states.push(file.state(current, next, et)?);
-            nodes.push(next);
+            nodes.push(segment.center);
+            segments.push(segment);
         }
-        Ok((nodes, states))
+        (nodes, segments)
     }
 
-    /// The file and centre a chain advances to, the way `spksfs` picks.
-    fn step(&self, body: i32, et: f64) -> Option<(&SpkFile, i32)> {
-        (self.spks()).find_map(|file| center_for(file, body, et).map(|next| (file, next)))
+    /// The exact segment a chain advances through, using furnished-file then
+    /// last-covering-in-file priority like `spksfs`.
+    fn step(&self, body: i32, et: f64) -> Option<&SpkSegment> {
+        self.spks().find_map(|file| {
+            file.segments().iter().rev().find(|segment| {
+                segment.target == body && segment.start_et <= et && et <= segment.end_et
+            })
+        })
+    }
+
+    /// Preserve the pool's established accumulation order: add the target
+    /// prefix, then subtract the center prefix in the same accumulator.
+    fn compose_values(up: &[EvaluatedSegment], down: &[EvaluatedSegment]) -> [f64; 6] {
+        let mut out = [0.0; 6];
+        for segment in up {
+            for (slot, value) in out.iter_mut().zip(segment.state) {
+                *slot += value;
+            }
+        }
+        for segment in down {
+            for (slot, value) in out.iter_mut().zip(segment.state) {
+                *slot -= value;
+            }
+        }
+        out
     }
 
     /// Euler angles and rates for `body_frame`, with their reference id.
@@ -309,15 +328,6 @@ impl KernelPool {
             })?;
         Ok(file.euler_state_with_ref(body_frame, et)?)
     }
-}
-
-/// The centre `spksfs` picks, from the last covering segment in file
-/// order. The reader lands on that same segment, so the chain reads the
-/// state through [`SpkFile::state`].
-fn center_for(file: &SpkFile, body: i32, et: f64) -> Option<i32> {
-    (file.segments().iter().rev())
-        .find(|s| s.target == body && s.start_et <= et && et <= s.end_et)
-        .map(|s| s.center)
 }
 
 /// Sort and merge raw segment windows into disjoint intervals.
