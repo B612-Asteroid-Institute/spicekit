@@ -9,23 +9,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- `SpkFile::state`, `KernelPool::spk_state`, and their Python default-state
-  counterparts now consistently return J2000 states. Prior 0.2.x behavior for
-  a directly read non-J2000 segment returned that segment's native frame;
-  callers that require ECLIPJ2000 should use the explicit output-frame APIs.
-- Add the public `SpkError::UnsupportedFrame(i32)` variant. Downstream Rust
-  code that exhaustively matches `SpkError` must handle the new variant. The
-  appropriate 0.x release version is intentionally left for release review;
-  this source change does not bump the package version.
+- Default SPK state APIs keep their 0.2.x signatures and native reference
+  frame for direct, reverse, and genuinely same-frame chain reads. Single-file
+  chains now stop arithmetic at the first common center instead of evaluating
+  and cancelling the shared suffix; this can change low-order result bits from
+  0.2.x while avoiding irrelevant work. A chain whose contributing segments
+  declare different frames now returns `SpkError::MixedFrames`; callers must
+  use an existing explicit-output-frame API to combine it safely.
+- Add the public `SpkError::UnsupportedFrame(i32)` and
+  `SpkError::MixedFrames { first, second }` variants. Downstream Rust code that
+  exhaustively matches `SpkError` must handle them. Release review should treat
+  this as a breaking 0.x API change (ordinarily `0.3.0`, not `0.2.4`); this
+  source change intentionally neither selects nor applies a version bump.
 
 ### Fixed
 
-- Normalize supported SPK segment frames (`J2000` and `ECLIPJ2000`) to
-  J2000 before direct, reverse, or chained state arithmetic; explicit-frame
-  APIs then apply the requested output rotation. Unsupported selected segment
-  frames fail instead of being treated as J2000. Single-file SSB fallback now
-  selects its existing preferred edge before evaluating it, so a discarded
-  unsupported edge cannot abort an otherwise valid chain.
+- Explicit SPK frame APIs now honor selected segment frames (`J2000` and
+  `ECLIPJ2000`), transforming only when native and requested axes differ and
+  before mixed-frame arithmetic. Native direct and homogeneous reads can still
+  interpolate otherwise uninterpreted frame ids; an explicit conversion of a
+  selected unsupported frame fails instead of treating it as J2000.
+- Resolve exact contributing routes before segment evaluation. Single-file SSB
+  fallback still uses its existing first-SSB-otherwise-first-non-SSB priority,
+  but discarded candidates and shared suffixes beyond the first common node no
+  longer abort an otherwise valid relative-state query. Because routing now
+  completes before payload evaluation, a coincident missing-route error takes
+  diagnostic precedence over a payload error on another selected edge.
 
 ## [0.2.3] — 2026-10-22
 

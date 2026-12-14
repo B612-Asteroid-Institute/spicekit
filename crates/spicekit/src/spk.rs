@@ -2,10 +2,10 @@
 //!
 //! Parses DAF segments into typed `SpkSegment`s and evaluates each
 //! supported NAIF data type at a requested TDB ephemeris time. Returned
-//! states are 6-vectors (km, km/s). Segment states are normalized from
-//! their declared inertial frame to J2000 before direct, reverse, or
-//! chained arithmetic; callers may request another supported output
-//! frame. All times are TDB seconds past J2000.
+//! states are 6-vectors (km, km/s). Segment interpolation preserves the
+//! declared reference frame. Default state APIs retain native values when
+//! every contributing segment uses one frame; mixed-frame routes require
+//! an explicit supported output frame. All times are TDB seconds past J2000.
 //!
 //! Supported data types:
 //! - **Type 2** — Chebyshev (position only). Velocity is the analytic
@@ -43,6 +43,9 @@ const MRU_EMPTY: usize = usize::MAX;
 /// NAIF inertial frame ids supported for SPK segment states.
 const J2000_FRAME_ID: i32 = 1;
 const ECLIPJ2000_FRAME_ID: i32 = 17;
+/// Conservative bound for a single-file body walk, plus room for its root.
+const MAX_CHAIN_DEPTH: usize = 32;
+const ROUTE_CAPACITY: usize = MAX_CHAIN_DEPTH + 2;
 
 #[derive(Debug, Error)]
 pub enum SpkError {
@@ -52,11 +55,17 @@ pub enum SpkError {
     NoCoverage { target: i32, center: i32, et: f64 },
     #[error("unsupported SPK data type {0}")]
     UnsupportedType(i32),
-    /// The selected segment declares an inertial frame this reader cannot
-    /// normalize. This public variant is new after 0.2.3; exhaustive matches
-    /// must include it.
+    /// An explicit-frame query selected a segment whose reference frame this
+    /// reader cannot rotate. Native direct and homogeneous-chain reads do not
+    /// need to interpret the frame id.
     #[error("unsupported SPK reference frame {0}")]
     UnsupportedFrame(i32),
+    /// A default-frame query cannot combine states stated in different axes.
+    /// Request an explicit output frame instead.
+    #[error(
+        "selected SPK route mixes reference frames {first} and {second}; request an explicit output frame"
+    )]
+    MixedFrames { first: i32, second: i32 },
     #[error("malformed Type 2 segment: {0}")]
     BadType2(&'static str),
 }
@@ -699,10 +708,38 @@ pub struct SpkFile {
     /// in `last_segment` without making `state()` history-dependent.
     /// See struct-level docs.
     cacheable: Vec<bool>,
-    /// Allows the overwhelmingly common DE-series case to retain its old
-    /// frame-free hot path. Non-J2000 files take the frame-normalizing path.
-    all_j2000: bool,
     last_segment: AtomicUsize,
+}
+
+/// One selected segment after interpolation, still in the segment's declared
+/// axes. Kept crate-private so routing layers can delay frame conversion until
+/// they know which edges actually contribute.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvaluatedSegment {
+    pub(crate) state: [f64; 6],
+    pub(crate) frame: i32,
+    pub(crate) center: i32,
+}
+
+impl EvaluatedSegment {
+    /// Convert a native state only when its selected segment's axes differ
+    /// from the requested axes. Unknown ids remain usable by native APIs but
+    /// fail closed when an interpretation is required.
+    pub(crate) fn in_frame(self, out_frame: NaifFrame) -> Result<[f64; 6], SpkError> {
+        let requested_id = match out_frame {
+            NaifFrame::J2000 => J2000_FRAME_ID,
+            NaifFrame::EclipJ2000 => ECLIPJ2000_FRAME_ID,
+        };
+        if self.frame == requested_id {
+            return Ok(self.state);
+        }
+        let native_frame = match self.frame {
+            J2000_FRAME_ID => NaifFrame::J2000,
+            ECLIPJ2000_FRAME_ID => NaifFrame::EclipJ2000,
+            frame => return Err(SpkError::UnsupportedFrame(frame)),
+        };
+        Ok(rotate_state(native_frame, out_frame, &self.state))
+    }
 }
 
 impl SpkFile {
@@ -777,14 +814,10 @@ impl SpkFile {
             }
         }
 
-        let all_j2000 = segments
-            .iter()
-            .all(|segment| segment.frame == J2000_FRAME_ID);
         Ok(SpkFile {
             segments,
             index,
             cacheable,
-            all_j2000,
             last_segment: AtomicUsize::new(MRU_EMPTY),
         })
     }
@@ -793,9 +826,12 @@ impl SpkFile {
         &self.segments
     }
 
-    /// State in the requested inertial frame. Every selected segment is
-    /// normalized from its declared frame before direct or chained state
-    /// arithmetic, then the resulting J2000 state is rotated to `out_frame`.
+    /// State in the requested inertial frame. Routing is resolved before any
+    /// segment is evaluated. Homogeneous routes are composed in their native
+    /// axes and transformed once; mixed routes transform each contributing
+    /// edge into `out_frame` before arithmetic. Route selection completes
+    /// before payload evaluation, so a coincident routing failure is reported
+    /// before a payload failure on another selected edge.
     pub fn state_in_frame(
         &self,
         target: i32,
@@ -803,192 +839,173 @@ impl SpkFile {
         et: f64,
         out_frame: NaifFrame,
     ) -> Result<[f64; 6], SpkError> {
-        let s = self.state(target, center, et)?;
-        Ok(rotate_state(NaifFrame::J2000, out_frame, &s))
-    }
-
-    /// J2000 state of `target` relative to `center` at `et` (TDB seconds
-    /// past J2000). Walks the body chain if no direct segment is available
-    /// for the pair: computes state(target -> SSB) and state(center ->
-    /// SSB) by recursively summing segments rooted at body 0 (SSB), then
-    /// subtracts. Each selected edge is first normalized from its declared
-    /// inertial frame; unsupported frames fail instead of being relabelled.
-    ///
-    /// The single-file fallback preserves its historical precedence: prefer
-    /// the first covering edge centered on SSB, otherwise use the first
-    /// covering non-SSB edge. This differs from [`crate::KernelPool`], whose
-    /// furnished-file routing follows `spksfs` last-covering priority.
-    ///
-    /// # Compatibility
-    ///
-    /// Prior 0.2.x behavior returned the native segment frame for a direct
-    /// non-J2000 pair. This method now has one unambiguous output frame:
-    /// J2000. Use [`Self::state_in_frame`] for an explicit alternative.
-    #[inline]
-    pub fn state(&self, target: i32, center: i32, et: f64) -> Result<[f64; 6], SpkError> {
-        if self.all_j2000 {
-            self.state_impl::<false>(target, center, et)
-        } else {
-            self.state_impl::<true>(target, center, et)
-        }
-    }
-
-    #[inline]
-    fn state_impl<const NORMALIZE_FRAMES: bool>(
-        &self,
-        target: i32,
-        center: i32,
-        et: f64,
-    ) -> Result<[f64; 6], SpkError> {
         if target == center {
             return Ok([0.0; 6]);
         }
-
-        // MRU fast path: skip the index entirely when consecutive calls
-        // hit the same segment (the dominant pattern in propagation).
-        // The `cacheable[cached]` gate is what guarantees the cache can
-        // never return a different segment than `try_direct` would for
-        // the same `(target, center, et)` (see struct docs).
-        let cached = self.last_segment.load(Ordering::Relaxed);
-        if cached < self.segments.len() && self.cacheable[cached] {
-            let seg = &self.segments[cached];
-            if seg.target == target
-                && seg.center == center
-                && et >= seg.start_et
-                && et <= seg.end_et
-            {
-                return Self::eval_segment::<NORMALIZE_FRAMES>(seg, et);
-            }
+        if let Some((segment, reverse)) = self.select_direct(target, center, et) {
+            return Self::eval_selected(segment, et, reverse)?.in_frame(out_frame);
         }
-
-        if let Some(s) = self.try_direct::<NORMALIZE_FRAMES>(target, center, et)? {
-            return Ok(s);
-        }
-        self.state_via_ssb_chain::<NORMALIZE_FRAMES>(target, center, et)
+        self.state_via_selected_chain(target, center, et, Some(out_frame))
     }
 
-    /// SSB-chain fallback path. Marked `#[cold]` so LLVM keeps it off
-    /// the hot I-cache line for `state()`.
-    #[cold]
-    #[inline(never)]
-    fn state_via_ssb_chain<const NORMALIZE_FRAMES: bool>(
-        &self,
-        target: i32,
-        center: i32,
-        et: f64,
-    ) -> Result<[f64; 6], SpkError> {
-        let t_ssb = self.state_wrt_ssb::<NORMALIZE_FRAMES>(target, et)?;
-        let c_ssb = self.state_wrt_ssb::<NORMALIZE_FRAMES>(center, et)?;
-        let mut out = [0.0_f64; 6];
-        for i in 0..6 {
-            out[i] = t_ssb[i] - c_ssb[i];
-        }
-        Ok(out)
-    }
-
-    /// Try to satisfy the pair from a single segment (or a single
-    /// reverse segment by negation). Returns `Ok(None)` when neither
-    /// direction has coverage at `et`. Segments are searched last to
-    /// first in file order, so when two segments for one pair both
-    /// cover `et` the later one wins, which is the choice `spksfs`
-    /// makes. Updates the MRU cache on a forward-direction hit
-    /// (reverse hits require state negation, so they're not cached,
-    /// the cache always points at a segment whose `target`/`center`
-    /// match the query exactly).
+    /// State of `target` relative to `center` at `et` (TDB seconds past
+    /// J2000), retaining the native reference frame used by the selected
+    /// segment or homogeneous selected chain. A route whose contributing
+    /// edges use different frames returns [`SpkError::MixedFrames`]; use
+    /// [`Self::state_in_frame`] to request explicit axes for such a route.
+    ///
+    /// Direct and reverse reads preserve the legacy native numeric values,
+    /// including for otherwise uninterpreted frame ids. The single-file
+    /// fallback also preserves its historical selection precedence: the first
+    /// covering SSB-centered edge, otherwise the first covering non-SSB edge.
+    /// This differs from [`crate::KernelPool`]'s `spksfs`-style priority.
+    /// Shared suffixes beyond the first common center are not evaluated and
+    /// cancelled as they were in 0.2.x; mathematically equivalent chains can
+    /// therefore differ in low-order floating-point bits. Route selection also
+    /// completes before payload evaluation, so a coincident routing failure is
+    /// reported before a payload failure on another selected edge.
     #[inline]
-    fn try_direct<const NORMALIZE_FRAMES: bool>(
-        &self,
-        target: i32,
-        center: i32,
-        et: f64,
-    ) -> Result<Option<[f64; 6]>, SpkError> {
-        if let Some(indices) = self.index.get(&(target, center)) {
-            for &i in indices.iter().rev() {
-                let seg = &self.segments[i];
-                if et >= seg.start_et && et <= seg.end_et {
-                    if self.cacheable[i] {
-                        self.last_segment.store(i, Ordering::Relaxed);
-                    }
-                    return Ok(Some(Self::eval_segment::<NORMALIZE_FRAMES>(seg, et)?));
-                }
-            }
-        }
-        if let Some(indices) = self.index.get(&(center, target)) {
-            for &i in indices.iter().rev() {
-                let seg = &self.segments[i];
-                if et >= seg.start_et && et <= seg.end_et {
-                    let mut s = Self::eval_segment::<NORMALIZE_FRAMES>(seg, et)?;
-                    for v in s.iter_mut() {
-                        *v = -*v;
-                    }
-                    return Ok(Some(s));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    #[inline]
-    fn eval_segment<const NORMALIZE_FRAMES: bool>(
-        seg: &SpkSegment,
-        et: f64,
-    ) -> Result<[f64; 6], SpkError> {
-        let native = match &seg.payload {
-            SpkPayload::Type2(t) => t.evaluate(et),
-            SpkPayload::Type3(t) => t.evaluate(et),
-            SpkPayload::Type9(t) => t.evaluate(et),
-            SpkPayload::Type13(t) => t.evaluate(et),
-            SpkPayload::Unsupported => Err(SpkError::UnsupportedType(seg.data_type)),
-        }?;
-        if !NORMALIZE_FRAMES {
-            debug_assert_eq!(seg.frame, J2000_FRAME_ID);
-            return Ok(native);
-        }
-        match seg.frame {
-            J2000_FRAME_ID => Ok(native),
-            ECLIPJ2000_FRAME_ID => Ok(rotate_state(
-                NaifFrame::EclipJ2000,
-                NaifFrame::J2000,
-                &native,
-            )),
-            frame => Err(SpkError::UnsupportedFrame(frame)),
-        }
-    }
-
-    /// State of `body` wrt SSB (NAIF 0) at `et`, by walking
-    /// `body -> next_center -> ... -> 0`. Detects cycles and bails if
-    /// the chain exceeds a conservative depth bound. Cold path — only
-    /// reached when no direct segment covers the requested pair.
-    #[cold]
-    #[inline(never)]
-    fn state_wrt_ssb<const NORMALIZE_FRAMES: bool>(
-        &self,
-        body: i32,
-        et: f64,
-    ) -> Result<[f64; 6], SpkError> {
-        if body == 0 {
+    pub fn state(&self, target: i32, center: i32, et: f64) -> Result<[f64; 6], SpkError> {
+        if target == center {
             return Ok([0.0; 6]);
         }
-        let mut total = [0.0_f64; 6];
-        let mut cur = body;
-        // NAIF body chains are shallow (planet -> barycenter -> SSB is
-        // depth 2); 32 is far beyond any realistic depth.
-        for _ in 0..32 {
-            let (delta, next_center) = self.step_toward_ssb::<NORMALIZE_FRAMES>(cur, et)?;
-            for i in 0..6 {
-                total[i] += delta[i];
+        if let Some((segment, reverse)) = self.select_direct(target, center, et) {
+            let mut state = Self::eval_native_state(segment, et)?;
+            if reverse {
+                for value in &mut state {
+                    *value = -*value;
+                }
             }
-            if next_center == 0 {
-                return Ok(total);
+            return Ok(state);
+        }
+        self.state_via_selected_chain(target, center, et, None)
+    }
+
+    /// Chain fallback: select both routes and their first common node before
+    /// evaluating only the prefixes that contribute to the relative state.
+    fn state_via_selected_chain(
+        &self,
+        target: i32,
+        center: i32,
+        et: f64,
+        out_frame: Option<NaifFrame>,
+    ) -> Result<[f64; 6], SpkError> {
+        let mut up_nodes = [0; ROUTE_CAPACITY];
+        let mut up_edges = [None; ROUTE_CAPACITY];
+        let up_len = self.fill_route(target, None, et, &mut up_nodes, &mut up_edges)?;
+
+        let mut down_nodes = [0; ROUTE_CAPACITY];
+        let mut down_edges = [None; ROUTE_CAPACITY];
+        let (up_edge_count, down_edge_count) = if center == 0 {
+            (up_len - 1, 0)
+        } else {
+            let down_len = self.fill_route(
+                center,
+                Some(&up_nodes[..up_len]),
+                et,
+                &mut down_nodes,
+                &mut down_edges,
+            )?;
+            let mut common = None;
+            for (down_index, node) in down_nodes[..down_len].iter().enumerate() {
+                if let Some(up_index) = up_nodes[..up_len]
+                    .iter()
+                    .position(|candidate| candidate == node)
+                {
+                    common = Some((up_index, down_index));
+                    break;
+                }
             }
-            if next_center == body {
-                return Err(SpkError::NoCoverage {
-                    target: body,
+            common.ok_or(SpkError::NoCoverage { target, center, et })?
+        };
+
+        let route_edges = || {
+            up_edges[..up_edge_count]
+                .iter()
+                .chain(&down_edges[..down_edge_count])
+                .map(|segment| segment.expect("selected route edge"))
+        };
+        let first_frame = route_edges()
+            .next()
+            .expect("non-identity route has an edge")
+            .frame;
+        if route_edges().all(|segment| segment.frame == first_frame) {
+            let mut target_state = [0.0; 6];
+            for segment in &up_edges[..up_edge_count] {
+                let state =
+                    Self::eval_native_state(segment.expect("selected target route edge"), et)?;
+                for (slot, value) in target_state.iter_mut().zip(state) {
+                    *slot += value;
+                }
+            }
+            let mut center_state = [0.0; 6];
+            for segment in &down_edges[..down_edge_count] {
+                let state =
+                    Self::eval_native_state(segment.expect("selected center route edge"), et)?;
+                for (slot, value) in center_state.iter_mut().zip(state) {
+                    *slot += value;
+                }
+            }
+            let state = std::array::from_fn(|index| target_state[index] - center_state[index]);
+            return match out_frame {
+                None => Ok(state),
+                Some(out_frame) => EvaluatedSegment {
+                    state,
+                    frame: first_frame,
                     center: 0,
-                    et,
-                });
+                }
+                .in_frame(out_frame),
+            };
+        }
+
+        let blank = EvaluatedSegment {
+            state: [0.0; 6],
+            frame: 0,
+            center: 0,
+        };
+        let mut up = [blank; ROUTE_CAPACITY];
+        for index in 0..up_edge_count {
+            up[index] =
+                Self::eval_segment(up_edges[index].expect("selected target route edge"), et)?;
+        }
+        let mut down = [blank; ROUTE_CAPACITY];
+        for index in 0..down_edge_count {
+            down[index] =
+                Self::eval_segment(down_edges[index].expect("selected center route edge"), et)?;
+        }
+        Self::compose_single_file(
+            &mut up[..up_edge_count],
+            &mut down[..down_edge_count],
+            out_frame,
+        )
+    }
+
+    fn fill_route<'a>(
+        &'a self,
+        body: i32,
+        stop: Option<&[i32]>,
+        et: f64,
+        nodes: &mut [i32; ROUTE_CAPACITY],
+        edges: &mut [Option<&'a SpkSegment>; ROUTE_CAPACITY],
+    ) -> Result<usize, SpkError> {
+        nodes[0] = body;
+        let mut len = 1;
+        while len <= MAX_CHAIN_DEPTH {
+            let current = nodes[len - 1];
+            let complete = match stop {
+                None => current == 0,
+                Some(stop) => stop.contains(&current),
+            };
+            if complete {
+                return Ok(len);
             }
-            cur = next_center;
+            let segment = self.select_step_toward_ssb(current, et)?;
+            if nodes[..len].contains(&segment.center) {
+                break;
+            }
+            nodes[len] = segment.center;
+            edges[len - 1] = Some(segment);
+            len += 1;
         }
         Err(SpkError::NoCoverage {
             target: body,
@@ -997,41 +1014,181 @@ impl SpkFile {
         })
     }
 
-    /// Pick one segment whose target is `body` and which covers `et`, using
-    /// the single-file fallback's existing precedence: the first SSB-centered
-    /// edge when one exists, otherwise the first matching non-SSB edge. This
-    /// is intentionally not the cross-center `spksfs` precedence implemented
-    /// by [`crate::KernelPool`]. Evaluate only the chosen edge so an unused
-    /// unsupported or malformed edge cannot abort the chain. Cold path.
-    #[cold]
-    #[inline(never)]
-    fn step_toward_ssb<const NORMALIZE_FRAMES: bool>(
-        &self,
-        body: i32,
-        et: f64,
-    ) -> Result<([f64; 6], i32), SpkError> {
-        let mut preferred: Option<&SpkSegment> = None;
-        for seg in &self.segments {
-            if seg.target != body {
-                continue;
-            }
-            if et < seg.start_et || et > seg.end_et {
-                continue;
-            }
-            if seg.center == 0 {
-                return Ok((Self::eval_segment::<NORMALIZE_FRAMES>(seg, et)?, 0));
-            }
-            if preferred.is_none() {
-                preferred = Some(seg);
+    /// Select a direct or reverse segment without touching its payload. The
+    /// same last-covering and MRU rules used before frame-aware reads remain.
+    #[inline]
+    fn select_direct(&self, target: i32, center: i32, et: f64) -> Option<(&SpkSegment, bool)> {
+        let cached = self.last_segment.load(Ordering::Relaxed);
+        if cached < self.segments.len() && self.cacheable[cached] {
+            let segment = &self.segments[cached];
+            if segment.target == target
+                && segment.center == center
+                && et >= segment.start_et
+                && et <= segment.end_et
+            {
+                return Some((segment, false));
             }
         }
-        match preferred {
-            Some(seg) => Ok((Self::eval_segment::<NORMALIZE_FRAMES>(seg, et)?, seg.center)),
-            None => Err(SpkError::NoCoverage {
-                target: body,
+
+        if let Some(indices) = self.index.get(&(target, center)) {
+            for &index in indices.iter().rev() {
+                let segment = &self.segments[index];
+                if et >= segment.start_et && et <= segment.end_et {
+                    if self.cacheable[index] {
+                        self.last_segment.store(index, Ordering::Relaxed);
+                    }
+                    return Some((segment, false));
+                }
+            }
+        }
+        if let Some(indices) = self.index.get(&(center, target)) {
+            for &index in indices.iter().rev() {
+                let segment = &self.segments[index];
+                if et >= segment.start_et && et <= segment.end_et {
+                    return Some((segment, true));
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn eval_native_state(segment: &SpkSegment, et: f64) -> Result<[f64; 6], SpkError> {
+        match &segment.payload {
+            SpkPayload::Type2(payload) => payload.evaluate(et),
+            SpkPayload::Type3(payload) => payload.evaluate(et),
+            SpkPayload::Type9(payload) => payload.evaluate(et),
+            SpkPayload::Type13(payload) => payload.evaluate(et),
+            SpkPayload::Unsupported => Err(SpkError::UnsupportedType(segment.data_type)),
+        }
+    }
+
+    #[inline]
+    fn eval_selected(
+        segment: &SpkSegment,
+        et: f64,
+        reverse: bool,
+    ) -> Result<EvaluatedSegment, SpkError> {
+        let mut evaluated = Self::eval_segment(segment, et)?;
+        if reverse {
+            for value in &mut evaluated.state {
+                *value = -*value;
+            }
+        }
+        Ok(evaluated)
+    }
+
+    /// Interpolate a selected segment in its native axes and carry the actual
+    /// frame id and center alongside the six-state. No rotation occurs here.
+    #[inline]
+    pub(crate) fn eval_segment(seg: &SpkSegment, et: f64) -> Result<EvaluatedSegment, SpkError> {
+        Ok(EvaluatedSegment {
+            state: Self::eval_native_state(seg, et)?,
+            frame: seg.frame,
+            center: seg.center,
+        })
+    }
+
+    pub(crate) fn evaluate_route(
+        route: &[&SpkSegment],
+        et: f64,
+    ) -> Result<Vec<EvaluatedSegment>, SpkError> {
+        route
+            .iter()
+            .map(|segment| {
+                let evaluated = Self::eval_segment(segment, et)?;
+                debug_assert_eq!(evaluated.center, segment.center);
+                Ok(evaluated)
+            })
+            .collect()
+    }
+
+    /// Choose first, evaluate later: the first covering SSB edge wins,
+    /// otherwise the first covering non-SSB edge wins. This historical
+    /// single-file precedence intentionally differs from [`crate::KernelPool`].
+    fn select_step_toward_ssb(&self, body: i32, et: f64) -> Result<&SpkSegment, SpkError> {
+        let mut preferred = None;
+        for segment in &self.segments {
+            if segment.target != body || et < segment.start_et || et > segment.end_et {
+                continue;
+            }
+            if segment.center == 0 {
+                return Ok(segment);
+            }
+            if preferred.is_none() {
+                preferred = Some(segment);
+            }
+        }
+        preferred.ok_or(SpkError::NoCoverage {
+            target: body,
+            center: 0,
+            et,
+        })
+    }
+
+    fn route_frame(up: &[EvaluatedSegment], down: &[EvaluatedSegment]) -> Result<i32, (i32, i32)> {
+        let mut frames = up.iter().chain(down).map(|segment| segment.frame);
+        let first = frames.next().expect("non-identity route has an edge");
+        for frame in frames {
+            if frame != first {
+                return Err((first, frame));
+            }
+        }
+        Ok(first)
+    }
+
+    /// Compose the selected target and center prefixes separately, preserving
+    /// selected-edge order, then subtract center from target.
+    fn compose_values(up: &[EvaluatedSegment], down: &[EvaluatedSegment]) -> [f64; 6] {
+        let mut target = [0.0; 6];
+        for segment in up {
+            for (slot, value) in target.iter_mut().zip(segment.state) {
+                *slot += value;
+            }
+        }
+        let mut center = [0.0; 6];
+        for segment in down {
+            for (slot, value) in center.iter_mut().zip(segment.state) {
+                *slot += value;
+            }
+        }
+        std::array::from_fn(|index| target[index] - center[index])
+    }
+
+    fn compose_single_file(
+        up: &mut [EvaluatedSegment],
+        down: &mut [EvaluatedSegment],
+        out_frame: Option<NaifFrame>,
+    ) -> Result<[f64; 6], SpkError> {
+        Self::compose_evaluated(up, down, out_frame, Self::compose_values)
+    }
+
+    pub(crate) fn compose_evaluated(
+        up: &mut [EvaluatedSegment],
+        down: &mut [EvaluatedSegment],
+        out_frame: Option<NaifFrame>,
+        compose_values: fn(&[EvaluatedSegment], &[EvaluatedSegment]) -> [f64; 6],
+    ) -> Result<[f64; 6], SpkError> {
+        match (Self::route_frame(up, down), out_frame) {
+            (Ok(_frame), None) => Ok(compose_values(up, down)),
+            (Err((first, second)), None) => Err(SpkError::MixedFrames { first, second }),
+            (Ok(frame), Some(out_frame)) => EvaluatedSegment {
+                state: compose_values(up, down),
+                frame,
                 center: 0,
-                et,
-            }),
+            }
+            .in_frame(out_frame),
+            (Err(_), Some(out_frame)) => {
+                let requested_id = match out_frame {
+                    NaifFrame::J2000 => J2000_FRAME_ID,
+                    NaifFrame::EclipJ2000 => ECLIPJ2000_FRAME_ID,
+                };
+                for segment in up.iter_mut().chain(down.iter_mut()) {
+                    segment.state = (*segment).in_frame(out_frame)?;
+                    segment.frame = requested_id;
+                }
+                Ok(compose_values(up, down))
+            }
         }
     }
 }

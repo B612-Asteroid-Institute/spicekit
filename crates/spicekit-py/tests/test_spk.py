@@ -46,8 +46,8 @@ def test_state_batch_matches_scalar(de440: NaifSpk) -> None:
 
 
 def test_state_batch_in_frame_j2000_matches_default(de440: NaifSpk) -> None:
-    # `state_batch` returns normalized J2000 states, so the explicit
-    # J2000 output path is identical.
+    # DE440's contributing segments are J2000, so its native default and
+    # explicit J2000 paths are identical.
     ets = np.array([-ONE_DAY_S, 0.0, ONE_DAY_S], dtype=np.float64)
     default = de440.state_batch(target=399, center=10, ets=ets)
     j2000 = de440.state_batch_in_frame(

@@ -50,7 +50,8 @@ impl NaifSpk {
         Ok(NaifSpk { inner })
     }
 
-    /// Return the J2000 state in km and km/s at TDB seconds past J2000.
+    /// Return the native-frame state in km and km/s at TDB seconds past J2000.
+    /// Mixed-frame chains require `state_batch_in_frame`.
     fn state(&self, target: i32, center: i32, et: f64) -> PyResult<(f64, f64, f64, f64, f64, f64)> {
         let s = self
             .inner
@@ -59,7 +60,8 @@ impl NaifSpk {
         Ok((s[0], s[1], s[2], s[3], s[4], s[5]))
     }
 
-    /// Return J2000 states in km and km/s for each requested epoch.
+    /// Return native-frame states in km and km/s for each requested epoch.
+    /// Mixed-frame chains require `state_batch_in_frame`.
     fn state_batch<'py>(
         &self,
         py: Python<'py>,

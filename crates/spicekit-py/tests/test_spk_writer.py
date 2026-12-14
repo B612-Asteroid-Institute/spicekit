@@ -14,6 +14,7 @@ import pytest
 from spicekit import NaifSpk, NaifSpkWriter
 
 J2000_FRAME_ID = 1
+ECLIPJ2000_FRAME_ID = 17
 ONE_HOUR_S = 3600.0
 
 
@@ -72,6 +73,37 @@ def test_type9_roundtrip_samples_match(tmp_path: Path) -> None:
     # At each sample epoch, Lagrange interpolation is exact.
     recovered = reader.state_batch(target=-900001, center=0, ets=epochs)
     np.testing.assert_allclose(recovered, states, rtol=0.0, atol=1e-9)
+
+
+def test_type9_non_j2000_default_stays_native(tmp_path: Path) -> None:
+    epochs, states = _synthetic_states(n=8, seed=7)
+    writer = NaifSpkWriter("spicekit-py-native-frame")
+    writer.add_type9(
+        target=-900017,
+        center=0,
+        frame_id=ECLIPJ2000_FRAME_ID,
+        start_et=float(epochs[0]),
+        end_et=float(epochs[-1]),
+        segment_id="ECLIP-T9",
+        degree=3,
+        states=states,
+        epochs=epochs,
+    )
+    out = tmp_path / "eclip_type9.bsp"
+    writer.write(str(out))
+    reader = NaifSpk(str(out))
+
+    native = reader.state_batch(target=-900017, center=0, ets=epochs)
+    explicit_native = reader.state_batch_in_frame(
+        target=-900017, center=0, ets=epochs, frame="ECLIPJ2000"
+    )
+    np.testing.assert_allclose(native, states, rtol=0.0, atol=1e-9)
+    np.testing.assert_array_equal(native, explicit_native)
+
+    j2000 = reader.state_batch_in_frame(
+        target=-900017, center=0, ets=epochs, frame="J2000"
+    )
+    assert not np.array_equal(native[:, [1, 2, 4, 5]], j2000[:, [1, 2, 4, 5]])
 
 
 def test_type9_rejects_bad_shapes(tmp_path: Path) -> None:
