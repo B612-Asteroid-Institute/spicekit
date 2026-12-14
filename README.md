@@ -24,7 +24,7 @@ distribution terms (see [`LICENSE-NOTICES`](./LICENSE-NOTICES)).
 
 ```toml
 [dependencies]
-spicekit = "0.2"
+spicekit = "0.3"
 ```
 
 ### Python

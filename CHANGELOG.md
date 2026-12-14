@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-14
+
 ### Changed
 
 - Default SPK state APIs keep their 0.2.x signatures and native reference
@@ -18,9 +20,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   use an existing explicit-output-frame API to combine it safely.
 - Add the public `SpkError::UnsupportedFrame(i32)` and
   `SpkError::MixedFrames { first, second }` variants. Downstream Rust code that
-  exhaustively matches `SpkError` must handle them. Release review should treat
-  this as a breaking 0.x API change (ordinarily `0.3.0`, not `0.2.4`); this
-  source change intentionally neither selects nor applies a version bump.
+  exhaustively matches `SpkError` must handle them. This breaking 0.x API
+  change is reflected in the minor-version advance from 0.2 to 0.3.
 
 ### Fixed
 
@@ -193,7 +194,8 @@ Initial public release.
   CSpice numerically and for `bodc2n` across all 539 unique built-in
   codes.
 
-[Unreleased]: https://github.com/B612-Asteroid-Institute/spicekit/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/B612-Asteroid-Institute/spicekit/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/B612-Asteroid-Institute/spicekit/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/B612-Asteroid-Institute/spicekit/releases/tag/v0.2.3
 [0.2.2]: https://github.com/B612-Asteroid-Institute/spicekit/releases/tag/v0.2.2
 [0.2.1]: https://github.com/B612-Asteroid-Institute/spicekit/releases/tag/v0.2.1
